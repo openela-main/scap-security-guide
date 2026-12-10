@@ -2,11 +2,10 @@
 # For more details see:
 # https://fedoraproject.org/wiki/Changes/CMake_to_do_out-of-source_builds
 %global _vpath_builddir build
-# global _default_patch_fuzz 2  # Normally shouldn't be needed as patches should apply cleanly
 
 Name:                 scap-security-guide
-Version:              0.1.82
-Release:              2%{?dist}.openela.1.0
+Version:              0.1.83
+Release:              1%{?dist}.openela.1.0
 Summary:              Security guidance and baselines in SCAP formats
 License:              BSD-3-Clause
 URL:                  https://github.com/ComplianceAsCode/content/
@@ -18,7 +17,7 @@ BuildArch:            noarch
 
 BuildRequires:        libxslt
 BuildRequires:        openscap-scanner >= 1.2.5
-BuildRequires:        cmake >= 2.8
+BuildRequires:        cmake >= 3.16
 BuildRequires:        python%{python3_pkgversion}-devel
 BuildRequires:        python%{python3_pkgversion}
 BuildRequires:        python%{python3_pkgversion}-jinja2
@@ -59,13 +58,13 @@ The %{name}-rule-playbooks package contains individual ansible playbooks per rul
 %prep
 %autosetup -p1
 
-%define cmake_defines_common -DSSG_SEPARATE_SCAP_FILES_ENABLED=OFF -DSSG_BASH_SCRIPTS_ENABLED=OFF -DSSG_BUILD_SCAP_12_DS=OFF -DSSG_BUILD_DISA_DELTA_FILES:BOOL=OFF
+%define cmake_defines_common -DSSG_SEPARATE_SCAP_FILES_ENABLED=OFF -DSSG_BASH_SCRIPTS_ENABLED=OFF -DSSG_BUILD_DISA_DELTA_FILES:BOOL=OFF
 %define cmake_defines_specific %{nil}
 %if 0%{?rhel}
-%define cmake_defines_specific -DSSG_PRODUCT_DEFAULT:BOOLEAN=OFF -DSSG_PRODUCT_RHEL%{rhel}:BOOLEAN=ON -DSSG_SCIENTIFIC_LINUX_DERIVATIVES_ENABLED:BOOL=OFF -DSSG_CENTOS_DERIVATIVES_ENABLED:BOOL=OFF -DSSG_ANSIBLE_PLAYBOOKS_PER_RULE_ENABLED:BOOL=ON -DSSG_SCE_ENABLED:BOOL=ON
+%define cmake_defines_specific -DSSG_PRODUCT_DEFAULT:BOOL=OFF -DSSG_PRODUCT_RHEL%{rhel}:BOOL=ON -DSSG_CENTOS_DERIVATIVES_ENABLED:BOOL=OFF -DSSG_ANSIBLE_PLAYBOOKS_PER_RULE_ENABLED:BOOL=ON
 %endif
 %if 0%{?centos}
-%define cmake_defines_specific -DSSG_PRODUCT_DEFAULT:BOOLEAN=OFF -DSSG_PRODUCT_RHEL%{centos}:BOOLEAN=ON -DSSG_SCIENTIFIC_LINUX_DERIVATIVES_ENABLED:BOOL=OFF -DSSG_CENTOS_DERIVATIVES_ENABLED:BOOL=ON -DSSG_SCE_ENABLED:BOOL=ON
+%define cmake_defines_specific -DSSG_PRODUCT_DEFAULT:BOOL=OFF -DSSG_PRODUCT_RHEL%{centos}:BOOL=ON -DSSG_CENTOS_DERIVATIVES_ENABLED:BOOL=ON
 %endif
 
 mkdir -p build
@@ -99,8 +98,11 @@ rm %{buildroot}/%{_docdir}/%{name}/Contributors.md
 %endif
 
 %changelog
-* Thu Sep 10 2026 Release Engineering <releng@openela.org> - 0.1.82.openela.1.0
+* Thu Dec 10 2026 Release Engineering <releng@openela.org> - 0.1.83.openela.1.0
 - Add OpenELA as derivative of RHEL
+
+* Wed Dec 02 2026 Jiri Jaburek <jjaburek@redhat.com> - 0.1.83-1
+- Rebase to scap-security-guide 0.1.83 (RHEL-317930)
 
 * Tue Sep 08 2026 Jan Černý <jcerny@redhat.com> - 0.1.82-2
 - Resolve dropped changelog entry
