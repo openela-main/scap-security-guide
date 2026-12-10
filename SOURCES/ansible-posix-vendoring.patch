@@ -1,0 +1,270 @@
+Vendor the POSIX modules used by the hardening collection
+
+Based on Gabriel Becker’s vendoring proposal. Fail the build when a
+required module is missing, and restrict module_utils extraction to
+regular Python files inside the expected tree.
+
+--- a/utils/ansible_roles_to_collection.py
++++ b/utils/ansible_roles_to_collection.py
+@@ -70,7 +70,9 @@
+ SSG_VERSION = _get_ssg_version()
+ 
+ COLLECTION_NAME = "rhel_hardening_roles"
+-COLLECTION_DEPENDENCIES = {"ansible.posix": ">=2.2.0"}
++# ansible.posix modules are vendored into this collection, so ansible.posix is
++# not declared as an external runtime dependency.
++COLLECTION_DEPENDENCIES = {}
+ COLLECTION_REPOSITORY = "https://github.com/ComplianceAsCode/content"
+ COLLECTION_HOMEPAGE = "https://github.com/ComplianceAsCode/content"
+ COLLECTION_MIN_PYTHON_VERSION = "3.12"
+@@ -135,6 +137,7 @@
+ # Collections used by the roles but not listed here remain external dependencies.
+ COLLECTIONS_TO_VENDOR = [
+     "community.general",
++    "ansible.posix",
+ ]
+ 
+ def detect_modules_to_bundle(roles_dirs, collections_to_vendor):
+@@ -197,7 +200,7 @@
+ 
+ - `ansible-core >= {min_ansible_version}`
+ - `Python >= {min_python_version}`
+-- `{ansible_posix_requirement}`
++- {ansible_posix_requirement}
+ 
+ ## Installation
+ 
+@@ -341,6 +344,20 @@
+         help="Version of community.general to download when --community-general is not provided."
+     )
+     parser.add_argument(
++        "--ansible-posix",
++        metavar="TARBALL",
++        dest="ansible_posix",
++        help="Path to an ansible.posix collection tarball. "
++             "Downloaded from Ansible Galaxy if not provided."
++    )
++    parser.add_argument(
++        "--ansible-posix-version",
++        default="latest",
++        dest="ansible_posix_version",
++        metavar="VERSION",
++        help="Version of ansible.posix to download when --ansible-posix is not provided."
++    )
++    parser.add_argument(
+         "--build",
+         action="store_true",
+         help="Build the collection artifact (.tar.gz) after creating the collection structure."
+@@ -408,21 +425,44 @@
+             member_path = f"plugins/modules/{module_name}.py"
+             try:
+                 member = tar.getmember(member_path)
+-            except KeyError:
+-                print(
+-                    f"  Warning: {member_path} not found in {namespace}.{name} tarball",
+-                    file=sys.stderr,
+-                )
+-                continue
+-            f = tar.extractfile(member)
+-            if f is None:
+-                continue
++            except KeyError as exc:
++                raise ValueError(
++                    f"Required module {member_path} not found in {namespace}.{name} tarball"
++                ) from exc
++            if not member.isfile():
++                raise ValueError(f"Expected a regular module file at {member_path}")
+             dest_path = os.path.join(dest_dir, f"{module_name}.py")
+-            with open(dest_path, "wb") as out:
+-                out.write(f.read())
++            with tar.extractfile(member) as source, open(dest_path, "wb") as out:
++                shutil.copyfileobj(source, out)
+             _make_vendored_module_self_contained(module_name, dest_path)
+             extracted[module_name] = dest_path
+             print(f"  Extracted {namespace}.{name}.{module_name}")
++    return extracted
++
++
++def extract_module_utils_from_collection(tarball_path, dest_dir):
++    """Extract plugins/module_utils/ from a collection tarball into dest_dir.
++
++    Vendored modules can import helpers from their collection's module_utils
++    directory, so those files need to be bundled as well.
++    """
++    prefix = "plugins/module_utils/"
++    extracted = []
++    with tarfile.open(tarball_path, "r:gz") as tar:
++        for member in tar.getmembers():
++            if not member.isfile() or not member.name.startswith(prefix):
++                continue
++            rel_path = member.name[len(prefix):]
++            if not rel_path.endswith(".py"):
++                continue
++            if any(part in ("", ".", "..") for part in rel_path.split("/")):
++                raise ValueError(f"Unexpected module_utils path: {member.name}")
++            dest_path = os.path.join(dest_dir, rel_path)
++            os.makedirs(os.path.dirname(dest_path), exist_ok=True)
++            with tar.extractfile(member) as source, open(dest_path, "wb") as out:
++                shutil.copyfileobj(source, out)
++            extracted.append(rel_path)
++    print(f"  Extracted {len(extracted)} module_utils file(s)")
+     return extracted
+ 
+ 
+@@ -467,7 +507,12 @@
+     collection_dir = os.path.join(
+         output_dir, "ansible_collections", namespace, collection_name
+     )
+-    for subdir in ("roles", os.path.join("plugins", "modules"), "meta"):
++    for subdir in (
++        "roles",
++        os.path.join("plugins", "modules"),
++        os.path.join("plugins", "module_utils"),
++        "meta",
++    ):
+         os.makedirs(os.path.join(collection_dir, subdir), exist_ok=True)
+     return collection_dir
+ 
+@@ -533,8 +578,12 @@
+     roles_list = "\n".join(f"- `{namespace}.{collection_name}.{r}`" for r in sorted(roles))
+     # Keep the documented runtime dependency in sync with the declared galaxy.yml
+     # dependency so the README never drifts from what the collection requires.
+-    posix_version = COLLECTION_DEPENDENCIES["ansible.posix"].replace(">=", ">= ")
+-    ansible_posix_requirement = f"ansible.posix {posix_version}"
++    # When ansible.posix is vendored, COLLECTION_DEPENDENCIES does not list it.
++    if "ansible.posix" in COLLECTION_DEPENDENCIES:
++        posix_version = COLLECTION_DEPENDENCIES["ansible.posix"].replace(">=", ">= ")
++        ansible_posix_requirement = f"`ansible.posix {posix_version}`"
++    else:
++        ansible_posix_requirement = "The ansible.posix modules are bundled with this collection."
+     content = README_TEMPLATE.format(
+         namespace=namespace,
+         collection_name=collection_name,
+@@ -709,6 +758,19 @@
+         dest_path = os.path.join(modules_dest, f"{module_name}.py")
+         shutil.copy2(src_path, dest_path)
+     print(f"Bundled {len(extracted_modules)} modules into plugins/modules/.")
++
++
++def bundle_module_utils(module_utils, src_dir, collection_dir):
++    """Copy extracted module_utils into plugins/module_utils/ of the collection."""
++    if not module_utils:
++        return
++    dest_root = os.path.join(collection_dir, "plugins", "module_utils")
++    for rel_path in module_utils:
++        src_path = os.path.join(src_dir, rel_path)
++        dest_path = os.path.join(dest_root, rel_path)
++        os.makedirs(os.path.dirname(dest_path), exist_ok=True)
++        shutil.copy2(src_path, dest_path)
++    print(f"Bundled {len(module_utils)} module_utils file(s) into plugins/module_utils/.")
+ 
+ 
+ # Custom modules shipped with this repository (not vendored from Galaxy). These
+@@ -923,18 +985,23 @@
+ 
+ def rewrite_fqcns(collection_dir, fqcn_map):
+     """
+-    Walk all roles in the collection and rewrite external FQCN references to
+-    point at the vendored modules inside this collection.
+-    """
+-    roles_dir = os.path.join(collection_dir, "roles")
++    Walk the roles and vendored plugins in the collection and rewrite external
++    FQCN references to point at the vendored modules inside this collection.
++    """
++    search_dirs = (
++        os.path.join(collection_dir, "roles"),
++        os.path.join(collection_dir, "plugins", "modules"),
++        os.path.join(collection_dir, "plugins", "module_utils"),
++    )
+     rewritten = 0
+-    for root, _dirs, files in os.walk(roles_dir):
+-        for filename in files:
+-            if not filename.endswith((".yml", ".yaml", ".py")):
+-                continue
+-            filepath = os.path.join(root, filename)
+-            _rewrite_file_fqcns(filepath, fqcn_map)
+-            rewritten += 1
++    for search_dir in search_dirs:
++        for root, _dirs, files in os.walk(search_dir):
++            for filename in files:
++                if not filename.endswith((".yml", ".yaml", ".py")):
++                    continue
++                filepath = os.path.join(root, filename)
++                _rewrite_file_fqcns(filepath, fqcn_map)
++                rewritten += 1
+     print(f"Processed {rewritten} files for FQCN rewriting.")
+ 
+ 
+@@ -1024,15 +1091,18 @@
+         # Map collection FQCN to (namespace, name) for downloading
+         collection_coords = {
+             "community.general": ("community", "general"),
++            "ansible.posix": ("ansible", "posix"),
+         }
+ 
+         # Resolve or download only the collection tarballs we actually need
+         collection_tarballs = {}
+         tarball_overrides = {
+             "community.general": args.community_general,
++            "ansible.posix": args.ansible_posix,
+         }
+         tarball_versions = {
+             "community.general": args.community_general_version,
++            "ansible.posix": args.ansible_posix_version,
+         }
+         for collection_fqcn in modules_to_bundle:
+             ns, name = collection_coords[collection_fqcn]
+@@ -1067,6 +1137,16 @@
+ 
+         # Copy vendored modules into plugins/modules/
+         bundle_modules(extracted_modules, collection_dir)
++
++        # Bundle module_utils used by the vendored modules. Some ansible.posix
++        # modules import helpers from plugins/module_utils/, so those files must
++        # be vendored too.
++        if "ansible.posix" in modules_to_bundle:
++            module_utils_dir = os.path.join(tmpdir, "module_utils")
++            module_utils = extract_module_utils_from_collection(
++                collection_tarballs["ansible.posix"], module_utils_dir,
++            )
++            bundle_module_utils(module_utils, module_utils_dir, collection_dir)
+ 
+         # Copy repository-local custom modules into plugins/modules/
+         bundle_local_modules(collection_dir)
+--- a/tests/unit/utils/test_ansible_roles_to_collection.py
++++ b/tests/unit/utils/test_ansible_roles_to_collection.py
+@@ -46,7 +46,7 @@
+     assert "redhat-rhel_hardening_roles-0.1.82.tar.gz" in readme
+     assert f"ansible-core >= {min_ansible_version}" in readme
+     assert f"Python >= {COLLECTION_MIN_PYTHON_VERSION}" in readme
+-    assert "ansible.posix >= 2.2.0" in readme
++    assert "The ansible.posix modules are bundled with this collection." in readme
+     assert "https://github.com/ComplianceAsCode/content/releases" in readme
+     assert "Create issue button" in readme
+     assert "top right corner of Automation Hub" in readme
+@@ -103,11 +103,11 @@
+     assert runtime["requires_ansible"] == f">={padded_version}"
+ 
+ 
+-def test_ansible_posix_is_not_vendored(tmp_path):
++def test_ansible_posix_is_vendored(tmp_path):
+     tasks = tmp_path / "tasks"
+     tasks.mkdir()
+     (tasks / "main.yml").write_text(
+-        "- name: Use external collections\n"
++        "- name: Use vendored POSIX collection\n"
+         "  ansible.posix.sysctl:\n"
+         "    name: kernel.pid_max\n"
+         "    value: 4194304\n"
+@@ -118,7 +118,10 @@
+ 
+     detected = detect_modules_to_bundle([tmp_path], COLLECTIONS_TO_VENDOR)
+ 
+-    assert detected == {"community.general": ["ini_file"]}
++    assert detected == {
++        "ansible.posix": ["sysctl"],
++        "community.general": ["ini_file"],
++    }
+ 
+ 
+ def test_vendored_module_inlines_external_documentation_fragment(tmp_path):

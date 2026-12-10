@@ -4,19 +4,37 @@
 %global _vpath_builddir build
 
 Name:		scap-security-guide
-Version:	0.1.82
-Release:	2%{?dist}
+Version:	0.1.83
+Release:	1%{?dist}
 Summary:	Security guidance and baselines in SCAP formats
 License:	BSD-3-Clause
 URL:		https://github.com/ComplianceAsCode/content/
 Source0:	https://github.com/ComplianceAsCode/content/releases/download/v%{version}/scap-security-guide-%{version}.tar.bz2
+
+# Build all three RHEL role sets, but ship the collection RPM only on RHEL 10.
+# The Hub generator and its downstream patches arrive with SSG 0.1.83.
+%global build_hardening_collection 0
+%if %{defined rhel} && %{undefined centos} && %{undefined eln} && v"%{version}" >= v"0.1.83"
+%global build_hardening_collection 1
+%endif
+
+%if %{build_hardening_collection}
+%global community_general_version 11.2.1
+%global ansible_posix_version 2.2.0
+Source1:        https://galaxy.ansible.com/api/v3/plugin/ansible/content/published/collections/artifacts/community-general-%{community_general_version}.tar.gz
+Source2:        https://galaxy.ansible.com/api/v3/plugin/ansible/content/published/collections/artifacts/ansible-posix-%{ansible_posix_version}.tar.gz
+%endif
 Patch0: disable_ospp.patch
+%if %{build_hardening_collection}
+Patch1: ansible-posix-vendoring.patch
+Patch2: ansible-collection-licenses.patch
+%endif
 
 BuildArch:	noarch
 
 BuildRequires:	libxslt
 BuildRequires:	openscap-scanner >= 1.2.5
-BuildRequires:	cmake >= 2.8
+BuildRequires:	cmake >= 3.16
 # To get python3 inside the buildroot require its path explicitly in BuildRequires
 BuildRequires: /usr/bin/python3
 BuildRequires:	python%{python3_pkgversion}
@@ -24,6 +42,18 @@ BuildRequires:	python%{python3_pkgversion}-jinja2
 BuildRequires:	python%{python3_pkgversion}-PyYAML
 BuildRequires:	python%{python3_pkgversion}-setuptools
 Requires:	xml-common, openscap-scanner >= 1.2.5
+
+%if %{build_hardening_collection}
+BuildRequires:  ninja-build
+%global collection_namespace redhat
+%global collection_name rhel_hardening_roles
+# Hub certification requires at least 1.0.0. Map 0.x.y to 1.x.y for
+# this collection, including the tree installed by the RPM.
+%global collection_version %{lua:print((rpm.expand("%{version}"):gsub("^0%.", "1.")))}
+%global collection_install_dir %{_datadir}/ansible/collections/ansible_collections
+%global collection_path %{collection_install_dir}/%{collection_namespace}/%{collection_name}
+%global collection_products rhel8 rhel9 rhel10
+%endif
 
 %description
 The scap-security-guide project provides a guide for configuration of the
@@ -56,16 +86,33 @@ Requires:	%{name} = %{version}-%{release}
 The %{name}-rule-playbooks package contains individual ansible playbooks per rule.
 %endif
 
+%if %{build_hardening_collection}
+%package -n rhel-hardening-roles
+Summary:        Ansible collection containing RHEL hardening roles
+License:        BSD-3-Clause AND GPL-3.0-or-later AND PSF-2.0
+Requires:       %{name} = %{version}-%{release}
+Requires:       ansible-core >= 2.16
+Provides:       ansible-collection(%{collection_namespace}.%{collection_name}) = %{collection_version}
+Provides:       bundled(ansible-collection(community.general)) = %{community_general_version}
+Provides:       bundled(ansible-collection(ansible.posix)) = %{ansible_posix_version}
+
+%description -n rhel-hardening-roles
+The %{collection_namespace}.%{collection_name} Ansible collection provides
+hardening roles for RHEL 8, 9, and 10. It bundles the modules that the roles
+use from community.general and ansible.posix. The installed collection tree
+can also be used to build the Automation Hub artifact.
+%endif
+
 %prep
 %autosetup -p1
 
-%define cmake_defines_common -DSSG_SEPARATE_SCAP_FILES_ENABLED=OFF -DSSG_BASH_SCRIPTS_ENABLED=OFF -DSSG_BUILD_SCAP_12_DS=OFF
+%define cmake_defines_common -DSSG_SEPARATE_SCAP_FILES_ENABLED=OFF -DSSG_BASH_SCRIPTS_ENABLED=OFF
 %define cmake_defines_specific %{nil}
 %if 0%{?rhel} && ! %{defined eln}
-%define cmake_defines_specific -DSSG_PRODUCT_DEFAULT:BOOLEAN=FALSE -DSSG_PRODUCT_RHEL%{rhel}:BOOLEAN=TRUE -DSSG_SCIENTIFIC_LINUX_DERIVATIVES_ENABLED:BOOL=OFF -DSSG_CENTOS_DERIVATIVES_ENABLED:BOOL=OFF -DSSG_ANSIBLE_PLAYBOOKS_PER_RULE_ENABLED:BOOL=ON -DSSG_SCE_ENABLED:BOOL=ON
+%define cmake_defines_specific -DSSG_PRODUCT_DEFAULT:BOOL=OFF -DSSG_PRODUCT_RHEL%{rhel}:BOOL=ON -DSSG_CENTOS_DERIVATIVES_ENABLED:BOOL=OFF -DSSG_ANSIBLE_PLAYBOOKS_PER_RULE_ENABLED:BOOL=ON
 %endif
 %if 0%{?centos}
-%define cmake_defines_specific -DSSG_PRODUCT_DEFAULT:BOOLEAN=FALSE -DSSG_PRODUCT_RHEL%{centos}:BOOLEAN=TRUE -DSSG_SCIENTIFIC_LINUX_DERIVATIVES_ENABLED:BOOL=OFF -DSSG_CENTOS_DERIVATIVES_ENABLED:BOOL=ON -DSSG_SCE_ENABLED:BOOL=ON
+%define cmake_defines_specific -DSSG_PRODUCT_DEFAULT:BOOL=OFF -DSSG_PRODUCT_RHEL%{centos}:BOOL=ON -DSSG_CENTOS_DERIVATIVES_ENABLED:BOOL=ON
 %endif
 
 mkdir -p build
@@ -73,13 +120,68 @@ mkdir -p build
 %cmake %{cmake_defines_common} %{cmake_defines_specific}
 %cmake_build
 
+%if %{build_hardening_collection}
+# Build the controller collection separately from the target-specific RPM content.
+collection_build="$PWD/build-hardening-collection"
+collection_roles="$PWD/build-hardening-roles"
+collection_output="$PWD/build-hardening-output"
+rm -rf -- "$collection_build" "$collection_roles" "$collection_output"
+
+product_flags=()
+for product in %{collection_products}; do
+    product_flags+=("-DSSG_PRODUCT_RHEL${product#rhel}:BOOL=ON")
+done
+
+/usr/bin/cmake -S . -B "$collection_build" -G Ninja \
+    -DCMAKE_BUILD_TYPE=Release \
+    -DSSG_PRODUCT_DEFAULT:BOOL=OFF \
+    "${product_flags[@]}" \
+    -DSSG_ANSIBLE_PLAYBOOKS_ENABLED:BOOL=ON \
+    -DSSG_ANSIBLE_PLAYBOOKS_PER_RULE_ENABLED:BOOL=OFF \
+    -DSSG_BASH_SCRIPTS_ENABLED:BOOL=OFF \
+    -DSSG_SEPARATE_SCAP_FILES_ENABLED:BOOL=OFF \
+    -DSSG_BUILD_DISA_DELTA_FILES:BOOL=OFF \
+    -DSSG_CENTOS_DERIVATIVES_ENABLED:BOOL=OFF \
+    -DSSG_SCAP_VALIDATION_ENABLED:BOOL=OFF \
+    -DSSG_LINKCHECKER_VALIDATION_ENABLED:BOOL=OFF \
+    -DSSG_OVAL_SCHEMATRON_VALIDATION_ENABLED:BOOL=OFF \
+    -DSSG_SHELLCHECK_BASH_FIXES_VALIDATION_ENABLED:BOOL=OFF \
+    -DSSG_BATS_TESTS_ENABLED:BOOL=OFF
+
+export PYTHONPATH="$PWD"
+role_args=()
+for product in %{collection_products}; do
+    ninja -C "$collection_build" %{?_smp_mflags} "generate-all-profile-playbooks-${product}"
+    mkdir -p "$collection_roles/$product"
+    python3 utils/ansible_playbook_to_role.py \
+        --build-playbooks-dir "$collection_build/ansible" \
+        --dry-run "$collection_roles/$product" \
+        --product "$product"
+    role_args+=(--roles-dir "$collection_roles/$product")
+done
+
+python3 utils/ansible_roles_to_collection.py \
+    --community-general "%{SOURCE1}" \
+    --ansible-posix "%{SOURCE2}" \
+    "${role_args[@]}" \
+    --output-dir "$collection_output" \
+    --target hub \
+    --collection %{collection_name} \
+    --version %{collection_version}
+%endif
+
 %install
 %cmake_install
 rm %{buildroot}/%{_docdir}/%{name}/README.md
 rm %{buildroot}/%{_docdir}/%{name}/Contributors.md
 
+%if %{build_hardening_collection}
+mkdir -p "%{buildroot}%{collection_install_dir}/%{collection_namespace}"
+cp -a "build-hardening-output/ansible_collections/%{collection_namespace}/%{collection_name}" \
+    "%{buildroot}%{collection_path}"
+%endif
+
 %files
-# To Enabled once the content for RHEL 10
 %{_datadir}/xml/scap/ssg/content
 %{_datadir}/%{name}/ansible/*.yml
 %lang(en) %{_mandir}/man8/scap-security-guide.8.*
@@ -98,7 +200,29 @@ rm %{buildroot}/%{_docdir}/%{name}/Contributors.md
 %{_datadir}/%{name}/ansible/rule_playbooks
 %endif
 
+%if %{build_hardening_collection}
+%files -n rhel-hardening-roles
+%dir %{collection_install_dir}
+%dir %{collection_install_dir}/%{collection_namespace}
+%dir %{collection_path}
+%license %{collection_path}/LICENSE
+%license %{collection_path}/COPYING
+%license %{collection_path}/PSF-license.txt
+%{collection_path}/.ansible-lint
+%{collection_path}/CHANGELOG.md
+%{collection_path}/README.md
+%{collection_path}/changelogs
+%{collection_path}/galaxy.yml
+%{collection_path}/meta
+%{collection_path}/plugins
+%{collection_path}/roles
+%endif
+
 %changelog
+* Wed Dec 02 2026 Jiri Jaburek <jjaburek@redhat.com> - 0.1.83-1
+- Rebase to scap-security-guide 0.1.83 (RHEL-317934)
+- Package the RHEL hardening roles Ansible collection
+
 * Tue Sep 08 2026 Jan Černý <jcerny@redhat.com> - 0.1.82-2
 - Resolve dropped changelog entry
 

@@ -1,0 +1,76 @@
+Ship licenses for the assembled Ansible collection
+
+Keep the upstream BSD license and copy the GPL and PSF texts for the
+bundled modules. Report the same licenses in the generated Galaxy
+metadata and README.
+
+--- a/utils/ansible_roles_to_collection.py
++++ b/utils/ansible_roles_to_collection.py
+@@ -637,6 +637,37 @@
+ 
+     shutil.copy2(os.path.join(SSG_ROOT, "LICENSE"), collection_dir)
+     print("Copied LICENSE")
++
++
++def _copy_collection_license(tarball, member_name, output_dir, output_name):
++    """Keep the bundled code's full license text in both the RPM and Hub tree."""
++    with tarfile.open(tarball, "r:gz") as archive:
++        member = archive.getmember(member_name)
++        if not member.isfile():
++            raise ValueError(f"Expected regular license file {member_name} in {tarball}")
++        path = os.path.join(output_dir, output_name)
++        with archive.extractfile(member) as source, open(path, "wb") as dest:
++            shutil.copyfileobj(source, dest)
++
++
++def _install_bundled_licenses(collection_dir, base_license, archives, source_overrides):
++    licenses = [base_license, "GPL-3.0-or-later"]
++    posix = archives.get("ansible.posix")
++    # The local ssg_hardening module is also GPL, even without external modules.
++    posix_license = posix or source_overrides.get("ansible.posix")
++    general_license = archives.get("community.general") or source_overrides.get("community.general")
++    if posix_license:
++        _copy_collection_license(posix_license, "COPYING", collection_dir, "COPYING")
++    elif general_license:
++        _copy_collection_license(
++            general_license, "LICENSES/GPL-3.0-or-later.txt", collection_dir, "COPYING"
++        )
++    else:
++        raise ValueError("A pinned collection source is required for the bundled GPL license text")
++    if posix:
++        _copy_collection_license(posix, "PSF-license.txt", collection_dir, "PSF-license.txt")
++        licenses.append("PSF-2.0")
++    return licenses
+ 
+ 
+ def _remove_bundled_collection_deps(meta_path, bundled_collections):
+@@ -1161,7 +1192,10 @@
+         # the collection carries no command-instead-of-module violations.
+         rewrite_command_tasks_to_module(collection_dir, new_fqcn)
+ 
+-        # Generate collection metadata
++        # Record licenses of the assembled payload, including bundled modules.
++        licenses = _install_bundled_licenses(
++            collection_dir, args.license_name, collection_tarballs, tarball_overrides
++        )
+         generate_galaxy_yml(
+             collection_dir, args.namespace, args.collection, args.version,
+             description=args.description,
+@@ -1169,7 +1203,7 @@
+             homepage=args.homepage,
+             issues=args.issues,
+             authors=[args.author],
+-            licenses=[args.license_name],
++            licenses=licenses,
+         )
+         generate_runtime_yml(collection_dir)
+         generate_collection_docs(
+@@ -1181,7 +1215,7 @@
+             args.issues,
+             args.installation_server,
+             args.author,
+-            args.license_name,
++            " AND ".join(licenses),
+         )
+ 
+     artifact_path = None
